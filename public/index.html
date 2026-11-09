@@ -306,8 +306,8 @@ const SEED_ADDITIONS = {
     // it, so attribution exists from the first assistant-authored change.
     actors: [
       {id:"user1", kind:"human", name:"Analyst"},
-      {id:"LLM3",  kind:"llm",   name:"Workbench assistant", model:"claude-sonnet-5"},
-      {id:"LLM4",  kind:"llm",   name:"Red team",            model:"claude-opus-5"},
+      {id:"LLM3",  kind:"llm",   name:"Workbench assistant", model:"claude-sonnet-5-5"},
+      {id:"LLM4",  kind:"llm",   name:"Red team",            model:"claude-opus-5-5"},
       {id:"seed",  kind:"system", name:"Seeded evidence"},
     ],
     settings: { activeActor:"user1", assistantActor:"LLM3", approvalMode:"staged", maxToolRounds:12, logConversations:true }
@@ -316,7 +316,7 @@ const SEED_ADDITIONS = {
     // Model choice is no longer bound to a task. One LLM actor per model, and
     // the old role-bound actors (Workbench assistant / Red team) are left in
     // place rather than deleted so existing attributions keep resolving.
-    settings: { assistantModel: "claude-sonnet-5", webTools: false }
+    settings: { assistantModel: "claude-sonnet-5-5", webTools: false }
   },
   9: {
     // P2: the changeset journal. Every assistant-authored change is
@@ -762,19 +762,30 @@ function source(id){ return db.sources.find(s=>s.id===id); }
    non-Anthropic model is a server-side credential-and-SDK change, not just a
    new entry here. */
 const ASSISTANT_MODELS = [
-  { model:"claude-opus-5",   name:"Claude Opus 5",   provider:"anthropic" },
-  { model:"claude-sonnet-5", name:"Claude Sonnet 5", provider:"anthropic" },
-  { model:"claude-fable-5-1",name:"Claude Fable 5.1",provider:"anthropic" },
-  { model:"claude-fable-5",  name:"Claude Fable 5",  provider:"anthropic" },
-  { model:"claude-haiku-4-5",name:"Claude Haiku 4.5",provider:"anthropic" },
+  // All Anthropic models run through the Claude Code CLI on the user's Claude
+  // subscription (server: claude-runner.mjs) — never an API key.
+  // `billing` is shown beside each name in the pickers, so who pays is never
+  // a guess. "subscription" = the user's Claude plan via Claude Code; "API" =
+  // per-token charges to the OpenAI API account (OPENAI_API_KEY); "external" =
+  // run outside LODESTONE, billed however that assistant is signed in.
+  { model:"claude-opus-5-5",   name:"Claude Opus 5.5",   provider:"anthropic", billing:"subscription" },
+  { model:"claude-sonnet-5-5", name:"Claude Sonnet 5.5", provider:"anthropic", billing:"subscription" },
+  { model:"claude-haiku-5-5",  name:"Claude Haiku 5.5",  provider:"anthropic", billing:"subscription" },
+  { model:"claude-fable-5-1",  name:"Claude Fable 5.1",  provider:"anthropic", billing:"subscription" },
   // Assistants LODESTONE cannot call. Selecting one turns Send into a handoff:
   // the request is written into a briefing, the user pastes one line into that
   // assistant, and the reply is collected from the inbox automatically.
-  { model:"external:claude-code", name:"Claude Code (external)", provider:"external" },
-  { model:"external:gpt",         name:"GPT (external)",         provider:"external" },
+  // Claude Code itself, launched by LODESTONE: it works from a briefing and
+  // returns a changeset, like the pasted handoff, but nobody has to paste.
+  { model:"claude-code:claude-opus-5-5", name:"Claude Code · Opus 5.5", provider:"claude-code", cliModel:"claude-opus-5-5", billing:"subscription" },
+  { model:"gpt-6-astra", name:"GPT-6-Astra", provider:"openai", billing:"api" },
+  { model:"gpt-6-sol",   name:"GPT-6-Sol",   provider:"openai", billing:"api" },
 ];
+const BILLING_LABEL = { subscription:"subscription", api:"paid API", external:"external — not billed by LODESTONE" };
+function modelOptionLabel(m){ return `${m.name} · ${BILLING_LABEL[m.billing] || m.billing || "?"}`; }
 function modelSpec(m){ return ASSISTANT_MODELS.find(x=>x.model===m); }
-function isExternalModel(m){ const x = modelSpec(m||assistantModel()); return !!x && x.provider === "external"; }
+function isExternalModel(m){ const x = modelSpec(m||assistantModel()); return !!x && (x.provider === "external" || x.provider === "claude-code"); }
+function isLaunchedModel(m){ const x = modelSpec(m||assistantModel()); return !!x && x.provider === "claude-code"; }
 function llmActorId(model){ return "llm:" + model; }
 // Ensure every known model has an actor, so attribution never dangles.
 function ensureLlmActors(target){
@@ -793,7 +804,7 @@ function actor(id){ return actors().find(a=>a.id===id); }
 function activeActor(){ return actor(db.settings && db.settings.activeActor) || actors().find(a=>a.kind==="human") || null; }
 function assistantModel(){
   const m = db.settings && db.settings.assistantModel;
-  return ASSISTANT_MODELS.some(x=>x.model===m) ? m : "claude-sonnet-5";
+  return ASSISTANT_MODELS.some(x=>x.model===m) ? m : "claude-sonnet-5-5";
 }
 function assistantActor(){ return actor(llmActorId(assistantModel())) || actors().find(a=>a.kind==="llm") || null; }
 function actorId(){ const a = activeActor(); return a ? a.id : "unknown"; }
@@ -1783,7 +1794,7 @@ function viewSettings(){
     <div class="frow"><label for="setActor">You are editing as</label>
       <select id="setActor">${actors().filter(a=>a.kind==="human").map(a=>`<option value="${esc(a.id)}" ${db.settings.activeActor===a.id?"selected":""}>${esc(a.name)} (${esc(a.id)})</option>`).join("")}</select></div>
     <div class="frow"><label for="setAsstModel">Assistant model — your choice, independent of the task</label>
-      <select id="setAsstModel">${ASSISTANT_MODELS.map(m=>`<option value="${esc(m.model)}" ${assistantModel()===m.model?"selected":""}>${esc(m.name)} — ${esc(m.model)}</option>`).join("")}</select></div>
+      <select id="setAsstModel">${ASSISTANT_MODELS.map(m=>`<option value="${esc(m.model)}" ${assistantModel()===m.model?"selected":""}>${esc(modelOptionLabel(m))} — ${esc(m.model)}</option>`).join("")}</select></div>
     <div class="frow"><label for="setWeb">Web access</label>
       <select id="setWeb">
         <option value="off" ${db.settings.webTools?"":"selected"}>Off — the assistant sees only this workspace</option>
@@ -1800,12 +1811,18 @@ function viewSettings(){
     <p class="hint" style="margin:-0.2rem 0 0.6rem;">${serverCaps && serverCaps.logFile
       ? `Writing to <code>lodestone/conversations/${esc(serverCaps.logFile)}</code> — user turns, assistant replies, the actions taken and any staged changes. The file is named for the date this session began and is gitignored, since it quotes workspace evidence.`
       : `Requires the local server.`}</p>
-    <div class="frow"><label for="setLimit">Daily spend cap (USD). Assistant calls are refused once the day's spend reaches it — <b>the assistant cannot raise this itself</b>.</label>
+    <div class="frow"><label for="setLimit">Daily usage cap (USD, API-equivalent). The assistant runs on your Claude subscription, so nothing is charged per call; this caps Claude Code's estimate of what the day's usage would have cost on the API, as a guard on your plan's usage limits. Runs are refused once it is reached — <b>the assistant cannot raise this itself</b>.</label>
       <input type="number" id="setLimit" min="0" max="500" step="0.5" value="${serverCaps && serverCaps.dailyLimitUsd != null ? esc(serverCaps.dailyLimitUsd) : ""}" ${serverCaps ? "" : "disabled"}>
     </div>
     <p class="hint" style="margin:-0.2rem 0 0.6rem;">${serverCaps
-      ? `Spent today: <b>$${(serverCaps.spentTodayUsd||0).toFixed(2)}</b> of $${(serverCaps.dailyLimitUsd||0).toFixed(2)} · current value comes from ${esc(serverCaps.limitSource||"the server")}. Saving here overrides <code>.env</code> from now on. A populate pass with web access on can cost $0.50–$1.00; ordinary questions are one to two cents.`
+      ? `Used today: <b>≈$${(serverCaps.spentTodayUsd||0).toFixed(2)}</b> API-equivalent of $${(serverCaps.dailyLimitUsd||0).toFixed(2)} · billed to ${esc(serverCaps.billing||"your Claude subscription")} · current value comes from ${esc(serverCaps.limitSource||"the server")}. Saving here overrides <code>.env</code> from now on.`
       : `Requires the local server — start it with <code>npm start</code>.`}</p>
+    <div class="frow"><label for="setApiLimit">Daily paid-API cap (USD) — GPT models. This is real money, billed per token to your OpenAI account; GPT runs are refused once the day's spend reaches it.</label>
+      <input type="number" id="setApiLimit" min="0" max="500" step="0.5" value="${serverCaps && serverCaps.apiDailyLimitUsd != null ? esc(serverCaps.apiDailyLimitUsd) : ""}" ${serverCaps ? "" : "disabled"}>
+    </div>
+    <p class="hint" style="margin:-0.2rem 0 0.6rem;">${serverCaps
+      ? (serverCaps.openai ? `Spent today: <b>$${(serverCaps.apiSpentTodayUsd||0).toFixed(2)}</b> of $${(serverCaps.apiDailyLimitUsd||0).toFixed(2)}. Separate from the subscription cap above — neither can use the other's allowance.` : `<code>OPENAI_API_KEY</code> is not set where the server runs, so the GPT models are unavailable.`)
+      : `Requires the local server.`}</p>
     <div class="frow"><label for="setApproval">Approval mode — how assistant edits are committed</label>
       <select id="setApproval">
         <option value="staged" ${db.settings.approvalMode==="staged"?"selected":""}>Staged — review before anything is committed</option>
@@ -2413,6 +2430,17 @@ document.addEventListener("click", ev=>{
     db.settings.maxToolRounds = rounds;
     db.settings.logConversations = document.getElementById("setLog").value !== "off";
     save();
+    const apiEl = document.getElementById("setApiLimit");
+    const apiLim = apiEl && apiEl.value !== "" ? Number(apiEl.value) : null;
+    if(apiLim != null && serverCaps && apiLim !== serverCaps.apiDailyLimitUsd){
+      if(apiLim > 20 && !confirm(`Set the daily paid-API cap to $${apiLim.toFixed(2)}? This is real money on your OpenAI account.`)){ render(); return; }
+      fetch("api/limit", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({usd: apiLim, kind:"api"})})
+        .then(r=>r.json())
+        .then(d=>{ if(d.error){ toast(d.error); return; }
+                   if(serverCaps) serverCaps.apiDailyLimitUsd = d.apiDailyLimitUsd;
+                   render(); toast(`Paid-API cap now $${d.apiDailyLimitUsd.toFixed(2)}`); })
+        .catch(()=>toast("The paid-API cap could not be reached on the server"));
+    }
     const limEl = document.getElementById("setLimit");
     const lim = limEl && limEl.value !== "" ? Number(limEl.value) : null;
     if(lim != null && serverCaps && lim !== serverCaps.dailyLimitUsd){

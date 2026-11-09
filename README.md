@@ -28,35 +28,59 @@ Full design: `LODESTONE-Assistant-Spec.md`.
 ```sh
 cd lodestone
 npm install                     # first time only
-cp .env.example .env            # then put your API key in .env
-npm start                       # → http://localhost:8787
+cp .env.example .env            # optional: data-connector keys, usage cap
+npm start                       # → http://localhost:8787 (loopback only)
 ```
 
-Open http://localhost:8787 and go to **Analyst tools**. Without a key the UI
-still works fully; assistant calls return a clear credentials error.
+The assistant runs through the **Claude Code CLI on your Claude subscription**
+— install Claude Code and log in with `/login` using your Pro/Max account. No
+Anthropic API key is used anywhere. Without a subscription login the UI still
+works fully; the assistant panel says why it cannot run.
 
 ### Configuration (.env)
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `MY_ANTHROPIC_KEY` | yes | — | API key from platform.claude.com → Settings → API keys |
-| `LODESTONE_DAILY_LIMIT_USD` | no | `2` | Hard cap on assistant spend per calendar day (UTC). Calls are refused at the cap. |
+| `LODESTONE_DAILY_LIMIT_USD` | no | `2` | Daily cap on assistant usage, as Claude Code's API-equivalent estimate (USD). Runs are refused at the cap. |
+| `OPENAI_API_KEY` | no | — | Enables GPT-6-Astra and GPT-6-Sol (paid API, billed per token to the OpenAI account) |
+| `LODESTONE_API_DAILY_LIMIT_USD` | no | `5` | Daily cap on paid-API (OpenAI) spend, in real USD |
+| `CLAUDE_BIN` | no | `claude` on PATH, else `~/.local/bin/claude` | Path to the Claude Code CLI |
 | `COMTRADE_API_KEY` | no | — | UN Comtrade subscription key (free tier). Enables the Comtrade model runner. |
 | `NLR_API_KEY` | no | — | National Laboratory of the Rockies API key (free, developer.nlr.gov/signup). Enables the Battery Policies and Incentives runner. |
 | `PORT` | no | `8787` | Server port |
 
-A real environment variable (e.g. `export MY_ANTHROPIC_KEY=...` in your shell)
-takes precedence over `.env`. `.env` and the spend ledger (`.spend.json`) are
-gitignored.
+A real environment variable takes precedence over `.env`. `.env` and the
+usage ledger (`.spend.json`) are gitignored.
 
-### Cost bounding
+### Billing: your Claude subscription, never the API
 
-Every reply shows an estimated cost and the running daily total (standard
-rates: Sonnet 5 $3/$15 per MTok, Opus 5 $5/$25; cache reads ~0.1×, cache
-writes ~1.25× input rate). Spend is tracked in `.spend.json` and calls are
-blocked once the daily cap is reached — the error message says how to raise it.
-For belt-and-braces, also set a monthly spend limit on the account itself at
-platform.claude.com → Billing → Spend limits.
+Every Anthropic model — Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1 —
+runs as a `claude -p` process (`claude-runner.mjs`), so usage counts against
+your Claude subscription's limits. In print mode the CLI silently prefers an
+API key whenever one is in its environment, so LODESTONE:
+
+* strips `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and
+  the Bedrock/Vertex/Foundry switches from every child process, and
+* checks `claude auth status` before each run, refusing unless it reports a
+  subscription login (`claude.ai`). There is no fallback to API billing.
+
+Each reply shows Claude Code's **API-equivalent estimate** for the turn and the
+day's running total. That is a usage gauge, not a charge; the daily cap bounds
+it so a runaway task cannot exhaust your plan's limits.
+
+### GPT-6-Astra and GPT-6-Sol: paid API
+
+The two GPT models are the exception, and the menu says so ("· paid API").
+They call the OpenAI Responses API (`openai-runner.mjs`) with
+`OPENAI_API_KEY` from the environment or `.env`, and **are billed per token to
+that OpenAI account**: Astra $10 / $50 and Sol $2 / $10 per million input /
+output tokens (OpenAI's standard tier, checked 2026-10-14). That is real money,
+so it has its own ledger (`.spend-api.json`) and its own daily cap (default
+$5, `LODESTONE_API_DAILY_LIMIT_USD` or Settings & data), separate from the
+subscription cap — neither can consume the other's allowance.
+
+The subscription terms cover your own use of Claude Code. The server binds to
+`127.0.0.1` only — do not expose it to other people.
 
 ## How the assistant works
 
@@ -64,12 +88,18 @@ The assistant rail is persistent on the right of **every** view, collapsible.
 Each card carries an **⚡ Ask** button that hands that card over as context, so
 "justify this" needs no ID typed.
 
-- **The browser owns the conversation and the tool loop.** Workspace state lives
-  in browser `localStorage`, so the server cannot see it and tools cannot run
-  there. The server makes exactly one Claude call per round-trip and stays
-  stateless; **your API key never reaches the page**. Model execution is the one
-  tool class that re-enters the server, through the same `/api/run` path the
-  Run-it-here button uses.
+- **The browser owns the tools.** Workspace state lives in browser
+  `localStorage`, so the actions can only execute there. Each turn is one
+  `claude -p` run whose only tools are LODESTONE's actions, served by a small
+  MCP bridge (`agent-bridge.mjs`): each call is relayed to the browser,
+  executed through the same registry the interface uses, and the result relayed
+  back. Claude Code's own tools are off, except WebSearch/WebFetch when web
+  access is on. The conversation continues across turns by resuming the
+  Claude Code session.
+- **Claude Code · Opus 5.5** is the external-changeset route without the
+  pasting: LODESTONE writes the briefing, launches Claude Code on it, and
+  collects the changeset. It can read briefings and write exactly one file —
+  its own changeset — and nothing else in the project (not `.env`).
 - **The assistant sees live state**, not a snapshot — it reads through tools, so
   edits you make mid-conversation are visible to it.
 - **An activity log renders each action as it executes** (`→ run_model
@@ -79,8 +109,8 @@ Each card carries an **⚡ Ask** button that hands that card over as context, so
   ID resolves; an invented ID renders as a visible broken reference, so citation
   hallucination is structurally visible rather than plausible-looking.
 - The stable system prompt and tool schemas are cached
-  (`cache_control: ephemeral`); the meter under each reply shows tokens and
-  cost against the daily cap. A request typically costs one to two cents.
+  by Claude Code; the meter under each reply shows tokens and the
+  API-equivalent estimate against the daily cap.
 
 ### What it can do today (P1)
 
@@ -114,9 +144,8 @@ would attach to.
   between them with Settings → Export/Import JSON).
 - Refusals (`stop_reason: "refusal"`) are surfaced as a plain message, not an
   error.
-- Rough cost: a Q&A turn against the seeded workspace is ~6–10K input tokens
-  (mostly cached after the first call) and ≤8K output. Sonnet 5: $3/M in,
-  $15/M out; Opus 5: $5/M in, $25/M out.
+- Rough usage: a short Q&A turn measured ≈$0.04–0.07 API-equivalent (Sonnet 5
+  / Opus 5.5 at the time of measurement), drawn from your subscription's limits rather than billed.
 - `PORT=xxxx npm start` to change the port.
 
 ## Which models LODESTONE can actually run
@@ -227,6 +256,6 @@ banner:
 | `artifact` | **Charts only.** The tool has no data export, so any figure read off the plot is an *estimate* — record it at *probable* confidence at best, never *established* |
 
 That last row is why the LLM is deliberately kept out of the execution path:
-Opus 5 translates a question into parameters and interprets the resulting
+The LLM translates a question into parameters and interprets the resulting
 chart, but it never "runs" the model, because a language model asked to run a
 simulator will produce fluent, plausible, fabricated numbers.

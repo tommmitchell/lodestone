@@ -6,6 +6,7 @@ node_modules/
 .env.*
 !.env.example
 .spend.json
+.spend-api.json
 .config.json
 
 # Assistant conversation logs — they quote workspace evidence verbatim.
@@ -35,3 +36,39 @@ models/*.xlsm
 models/*.xlsx
 
 .DS_Store
+
+# Claude Code session files for assistant runs (claude-runner.mjs)
+.agent-home/
+# --- workspace sync: shared ignore rules ---
+# machine noise, editor backups, environments, secrets
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+node_modules/
+.env
+.env.*
+!.env.example
+.claude/
+*~
+\#*\#
+.#*
+# data files are not committed (see DATA.md)
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.geojson
+*.xlsx
+*.xlsm
+*.xls
+*.zip
+*.gz
+*.pkl
+*.h5
+*.npz
+*.log
+logs/

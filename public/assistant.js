@@ -16,11 +16,13 @@ let aChat = [];      // {role:'user'|'assistant', text, log?, error?, model?, us
 let aBusy = false;
 let aOpen = true;
 let aCtx = null;     // context chip: {kind:'card'|'model', id}
-let aConv = [];      // raw Claude-format messages (the real conversation)
-/* Server-side tools may allocate a container, and every later request in the
-   same conversation has to name it. It belongs to the conversation, so it is
-   cleared whenever the conversation is. */
-let aContainer = null;
+let aConv = [];      // the user's turns, as sent (the model's side lives in its session)
+/* Each turn is one `claude -p` run on the user's subscription. Claude Code
+   keeps the conversation in a session; the next turn resumes it by id. It
+   belongs to the conversation, so it is cleared whenever the conversation is. */
+let aSession = null;
+let aRun = null;     // {run, token} of the turn in flight, so a reload can cancel it
+let aOaiPrev = null; // GPT: last OpenAI response id, chaining the conversation there
 
 /* ============================================================================
    THE ACTIONS REGISTRY — parity made structural.
@@ -944,7 +946,8 @@ async function aSend(prepared, task) {
   if (aCtx && aCtx.kind === "card" && card(aCtx.id)) hint = `\n[The user is currently looking at card ${aCtx.id}.]`;
   else if (aCtx && aCtx.kind === "model") hint = `\n[The user is currently looking at model ${aCtx.id}.]`;
   // Only on the first turn of a conversation; later turns already have it.
-  userText = (aConv.length === 0 ? frame + hint + "\n" : (hint ? hint + "\n" : "")) + q;
+  const isGpt = (modelSpec(model) || {}).provider === "openai";
+  userText = (!(isGpt ? aOaiPrev : aSession) ? frame + hint + "\n" : (hint ? hint + "\n" : "")) + q;
 
   // A turn owns one changeset. Any earlier un-reviewed one is committed to the
   // journal first rather than being silently extended by unrelated work.
@@ -960,42 +963,62 @@ async function aSend(prepared, task) {
   if (input) input.value = "";
   render();
 
+  if (isGpt) {
+    try { await gptTurn(entry, userText, model, task, maxRounds); }
+    catch (e) { entry.text = `The assistant failed: ${e && e.message ? e.message : e}`; entry.error = true; }
+    aBusy = false;
+    if (aChangeset && !aChangeset.ops.length) { aChangeset = null; db.pendingChangeset = null; save(); }
+    logExchange(q, entry, task);
+    render();
+    return;
+  }
+
+  /* One `claude -p` run per turn, billed to the user's Claude subscription.
+     The browser still owns the tools: each LODESTONE tool call arrives as an
+     event, executes here against the live workspace through the same registry
+     the interface uses, and its result is posted back to the waiting run. */
   try {
-    for (let round = 0; round < maxRounds; round++) {
-      const resp = await fetch("api/assistant", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ messages: aConv, tools: toolSchemas(), model, task,
-                               webTools: !!(db.settings && db.settings.webTools),
-                               ...(aContainer ? { container: aContainer } : {}) }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) { entry.text = data.error || `Request failed (${resp.status})`; entry.error = true; break; }
-
-      entry.model = data.model; entry.usage = data.usage; entry.cost = data.cost;
-      if (data.container) aContainer = data.container;
-      const content = data.content || [];
-      const toolUses = content.filter(b => b.type === "tool_use");
-      const says = content.filter(b => b.type === "text").map(b => b.text).join("\n").trim();
-      if (says) entry.text = entry.text ? entry.text + "\n" + says : says;
-
-      if (!toolUses.length) break;                    // plain end_turn
-
-      aConv.push({ role: "assistant", content });
-      const results = [];
-      for (const u of toolUses) {
-        const out = await execAction(u.name, u.input);
-        entry.log.push(logLine(u.name, u.input, out));
-        render();                                     // live activity log
-        results.push({ type: "tool_result", tool_use_id: u.id, content: JSON.stringify(out).slice(0, 60000),
-                       ...(out && out.error ? { is_error: true } : {}) });
+    const startResp = await fetch("api/agent/start", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: userText, tools: toolSchemas(), model, task, maxTurns: maxRounds,
+                             webTools: !!(db.settings && db.settings.webTools),
+                             ...(aSession ? { sessionId: aSession } : {}) }),
+    });
+    const started = await startResp.json();
+    if (!startResp.ok) { entry.text = started.error || `Request failed (${startResp.status})`; entry.error = true; }
+    else {
+      aRun = { run: started.run, token: started.token };
+      const q2 = `run=${encodeURIComponent(aRun.run)}&token=${encodeURIComponent(aRun.token)}`;
+      let after = 0, done = null;
+      while (!done) {
+        const r = await fetch(`api/agent/events?${q2}&after=${after}`, { cache: "no-store" });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `Event poll failed (${r.status})`);
+        after = d.next;
+        for (const ev of d.events) {
+          if (ev.kind === "call") {
+            const out = await execAction(ev.name, ev.input);
+            entry.log.push(logLine(ev.name, ev.input, out));
+            render();                                 // live activity log
+            await fetch("api/agent/result", { method: "POST", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ...aRun, callId: ev.callId, result: out === undefined ? null : out }) });
+          } else if (ev.kind === "log") {
+            entry.log.push({ name: ev.name, args: ev.args || "", note: "", bad: !!ev.bad });
+            render();
+          } else if (ev.kind === "done") done = ev;
+        }
       }
-      aConv.push({ role: "user", content: results });
-
-      if (round === maxRounds - 1) {
-        const done = (aChangeset && aChangeset.ops.length) || 0;
-        entry.text += (entry.text ? "\n\n" : "") +
-          `_(Stopped at the ${maxRounds}-round tool cap. ${done ? `${done} change${done === 1 ? "" : "s"} were made and are listed below for review.` : "No changes were made."} Raise the cap in Settings, or narrow the request.)_`;
-      }
+      aRun = null;
+      entry.model = done.model; entry.usage = done.usage; entry.cost = done.cost;
+      if (done.sessionId) aSession = done.sessionId;
+      const made = (aChangeset && aChangeset.ops.length) || 0;
+      const madeNote = made ? `${made} change${made === 1 ? "" : "s"} were made and are listed below for review.` : "No changes were made.";
+      if (done.ok) entry.text = done.text;
+      else if (done.stop === "max_turns") entry.text = (done.text ? done.text + "\n\n" : "") +
+        `_(Stopped at the ${maxRounds}-turn cap. ${madeNote} Raise the cap in Settings, or narrow the request.)_`;
+      else if (done.stop === "max_budget") entry.text = (done.text ? done.text + "\n\n" : "") +
+        `_(Stopped at the daily usage cap. ${madeNote} Raise the cap in Settings & data.)_`;
+      else { entry.text = done.error || "The assistant failed."; entry.error = true; }
     }
     if (!entry.text) entry.text = "(no answer)";
   } catch (e) {
@@ -1004,12 +1027,66 @@ async function aSend(prepared, task) {
       : `The assistant failed: ${e && e.message ? e.message : e}`;
     entry.error = true;
   }
-  aBusy = false;
+  aBusy = false; aRun = null;
   if (aChangeset && !aChangeset.ops.length) { aChangeset = null; db.pendingChangeset = null; save(); }
   logExchange(q, entry, task);
   render();
   const el = document.getElementById("aInput");
   if (el) el.focus();
+}
+
+/* GPT models: PAID API, one OpenAI Responses call per round. The browser runs
+   each function call through the same registry, then sends the outputs back
+   chained by previous_response_id. Cost accumulates across the turn's rounds. */
+async function gptTurn(entry, userText, model, task, maxRounds) {
+  let input = [{ role: "user", content: userText }];
+  let prev = aOaiPrev, spent = 0;
+  for (let round = 0; round < maxRounds; round++) {
+    const resp = await fetch("api/agent/openai", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, input, task, tools: toolSchemas(),
+                             webTools: !!(db.settings && db.settings.webTools),
+                             ...(prev ? { previousResponseId: prev } : {}) }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) { entry.text = (entry.text ? entry.text + "\n\n" : "") + (data.error || `Request failed (${resp.status})`); entry.error = true; return; }
+    prev = data.id; aOaiPrev = prev;
+    spent += data.cost.request_usd;
+    entry.model = data.model; entry.usage = data.usage; entry.cost = { ...data.cost, request_usd: spent };
+    const out = data.output || [];
+    for (const it of out) {
+      if (it.type === "web_search_call") {
+        const a = it.action || {};
+        entry.log.push({ name: "web_search", args: a.query ? `query=${a.query}` : (a.url ? `url=${a.url}` : ""), note: "", bad: false });
+      }
+    }
+    const says = out.filter(it => it.type === "message")
+      .flatMap(it => (it.content || []).filter(c => c.type === "output_text").map(c => c.text)).join("\n").trim();
+    if (says) entry.text = entry.text ? entry.text + "\n" + says : says;
+    const calls = out.filter(it => it.type === "function_call");
+    render();
+    if (!calls.length) {
+      if (data.status === "incomplete") entry.text += `\n\n_(Reply cut short: ${(data.incomplete && data.incomplete.reason) || "incomplete"}.)_`;
+      if (!entry.text) entry.text = "(no answer)";
+      return;
+    }
+    input = [];
+    for (const c of calls) {
+      let args = {};
+      try { args = JSON.parse(c.arguments || "{}"); } catch { args = {}; }
+      const res = await execAction(c.name, args);
+      entry.log.push(logLine(c.name, args, res));
+      render();                                       // live activity log
+      input.push({ type: "function_call_output", call_id: c.call_id, output: JSON.stringify(res === undefined ? null : res).slice(0, 60000) });
+    }
+    if (round === maxRounds - 1) {
+      const done = (aChangeset && aChangeset.ops.length) || 0;
+      entry.text += (entry.text ? "\n\n" : "") +
+        `_(Stopped at the ${maxRounds}-round tool cap. ${done ? `${done} change${done === 1 ? "" : "s"} were made and are listed below for review.` : "No changes were made."} Raise the cap in Settings, or narrow the request.)_`;
+      // The chain now ends on unanswered calls; start the next turn fresh.
+      aOaiPrev = null;
+    }
+  }
 }
 
 /* ---------------- Changeset drawer ----------------
@@ -1081,7 +1158,7 @@ Then reply with: the conclusion, the confidence you gave it and why, what would 
    exist, so the switch resets it — and any unreviewed changeset goes with the
    workspace it was made in, since it is stored there. */
 function aResetForWorkspace() {
-  aChat = []; aConv = []; aCtx = null; aContainer = null;
+  aChat = []; aConv = []; aCtx = null; aSession = null; aOaiPrev = null;
   loadChangeset();
 }
 
@@ -1592,11 +1669,13 @@ async function prepareExternalRequest(request){
   const briefingPath = (serverCaps && serverCaps.paths && serverCaps.paths.briefingLatest)
     || (saved && saved.latestPath) || "lodestone/briefings/latest.md";
   const paste = `Read the briefing at ${briefingPath} and follow the request made there.`;
-  const entry = { role:"assistant", external:true, awaiting:true, requestId,
-                  paste, briefingFile: saved.file, log:[], text:"" };
+  const launched = isLaunchedModel();
+  const entry = { role:"assistant", external:true, awaiting:true, requestId, launched,
+                  paste: launched ? null : paste, briefingFile: saved.file, log:[], text:"" };
   aChat.push(entry);
   aBusy = false;
   render();
+  if (launched) launchClaudeCode(entry, spec);
 
   // Watch the inbox. The agent writes one file; we look only for this request's
   // token, so two outstanding requests cannot be confused for one another.
@@ -1621,6 +1700,41 @@ async function prepareExternalRequest(request){
         }
       } catch(e){ /* server momentarily unreachable; keep waiting */ }
     }, 2000) };
+}
+
+/* Claude Code, launched by the server on the user's subscription instead of
+   pasted into a terminal. Its own tool use streams into the activity log; the
+   changeset it writes is collected by the inbox watcher exactly as before. */
+async function launchClaudeCode(entry, spec){
+  const fail = (msg) => { stopWatching(); entry.awaiting = false; entry.error = true; entry.text = msg; render(); };
+  let run;
+  try {
+    const r = await fetch("api/external/launch", { method:"POST", headers:{"content-type":"application/json"},
+      body: JSON.stringify({ requestId: entry.requestId, briefingFile: entry.briefingFile, model: spec.cliModel }) });
+    run = await r.json();
+    if (!r.ok) return fail(run.error || `Launch failed (${r.status})`);
+  } catch(e) { return fail(`Could not launch Claude Code: ${e.message}`); }
+  entry.run = { run: run.run, token: run.token };
+  const q = `run=${encodeURIComponent(run.run)}&token=${encodeURIComponent(run.token)}`;
+  let after = 0;
+  try {
+    for (;;) {
+      const r = await fetch(`api/agent/events?${q}&after=${after}`, { cache:"no-store" });
+      const d = await r.json();
+      if (!r.ok) return fail(d.error || `Event poll failed (${r.status})`);
+      after = d.next;
+      for (const ev of d.events) {
+        if (ev.kind === "log") { entry.log.push({ name: ev.name, args: ev.args || "", note: "", bad: !!ev.bad }); render(); }
+        else if (ev.kind === "done") {
+          entry.cost = ev.cost; entry.model = ev.model;
+          if (!ev.ok) return fail(ev.error || (ev.stop === "max_budget" ? "Stopped at the daily usage cap." : "Claude Code stopped before finishing."));
+          // Finished: the watcher should find the file within a poll or two.
+          setTimeout(() => { if (entry.awaiting) fail("Claude Code finished without writing a changeset." + (ev.text ? "\n\n" + ev.text : "")); }, 8000);
+          return;
+        }
+      }
+    }
+  } catch(e) { /* server went away; the inbox watcher keeps looking */ }
 }
 
 async function collectExternalReply(entry, file){
@@ -1675,6 +1789,13 @@ function linkifyRefs(text) {
 
 function aMsgHTML(m) {
   if (m.role === "user") return `<div class="amsg user"><span class="who">You</span><div>${esc(m.text)}</div></div>`;
+  if (m.external && m.launched && m.awaiting) {
+    const log = (m.log || []).length
+      ? `<div class="alog">${m.log.map(l => `<div class="${l.bad ? "bad" : "ok"}">→ ${esc(l.name)}${l.args ? " " + esc(l.args) : ""}</div>`).join("")}</div>` : "";
+    return `<div class="amsg bot"><span class="who">${esc((assistantActor()||{}).name||"Claude Code")}</span>
+      <div style="font-size:0.72rem;color:var(--copper);">${m.writing ? "Writing the changeset…" : "Working on your subscription — reading the briefing and researching. The changeset is collected automatically."}
+        <button class="btn small" data-action="aStopWatch">Stop</button></div>${log}</div>`;
+  }
   if (m.external && (m.awaiting || m.paste)) {
     const log = (m.log || []).length
       ? `<div class="alog">${m.log.map(l => `<div class="${l.bad ? "bad" : "ok"}">→ ${esc(l.name)}${l.args ? " " + esc(l.args) : ""}${l.note ? ` · ${esc(l.note)}` : ""}</div>`).join("")}</div>` : "";
@@ -1694,7 +1815,11 @@ function aMsgHTML(m) {
     ? `<div class="alog">${m.log.map(l => `<div class="${l.bad ? "bad" : "ok"}">→ ${esc(l.name)}${l.args ? " " + esc(l.args) : ""}${l.note ? ` · ${esc(l.note)}` : ""}</div>`).join("")}</div>` : "";
   const gaps = (m.gaps || []).length
     ? `<div style="font-size:0.72rem;color:var(--copper);margin-top:0.35rem;"><b>Evidence gaps:</b> ${m.gaps.map(linkifyRefs).join(" · ")}</div>` : "";
-  const cost = (m.cost && !m.external) ? ` · ~$${m.cost.request_usd.toFixed(3)} (today $${m.cost.today_usd.toFixed(2)} of $${m.cost.daily_limit_usd.toFixed(2)})` : "";
+  // Billed to the subscription: the dollar figure is Claude Code's API-equivalent
+  // estimate, shown as a usage gauge against the daily cap — not a charge.
+  const cost = (m.cost && !m.external) ? (m.cost.billing === "api"
+    ? ` · $${m.cost.request_usd.toFixed(3)} PAID API (today $${m.cost.today_usd.toFixed(2)} of $${m.cost.daily_limit_usd.toFixed(2)} API cap)`
+    : ` · ≈$${m.cost.request_usd.toFixed(3)} API-equivalent, on your subscription (today ≈$${m.cost.today_usd.toFixed(2)} of $${m.cost.daily_limit_usd.toFixed(2)} cap)`) : "";
   const meta = m.error ? "" : `<div style="font-size:0.64rem;color:var(--ink-3);margin-top:0.3rem;">${esc(m.model || "")}${m.usage ? ` · ${m.usage.input_tokens} in / ${m.usage.output_tokens} out${m.usage.cache_read_input_tokens ? ` · ${m.usage.cache_read_input_tokens} cached` : ""}` : ""}${esc(cost)}</div>`;
   return `<div class="amsg ${m.error ? "err" : "bot"}"><span class="who">${esc((assistantActor() || {}).name || "Assistant")}</span>
     ${log}<div style="white-space:pre-wrap;">${linkifyRefs(m.text)}</div>${gaps}${meta}</div>`;
@@ -1718,7 +1843,8 @@ function renderAssistant() {
   const who = assistantActor() || {};
   // Say plainly when the assistant cannot run, rather than offering an input
   // that will fail on send.
-  const noKey = serverCaps && serverCaps.assistant === false;
+  const gptSel = (modelSpec(assistantModel()) || {}).provider === "openai";
+  const noKey = serverCaps && (gptSel ? serverCaps.openai === false : serverCaps.assistant === false);
   const ctxChip = aCtx && (aCtx.kind === "card" ? card(aCtx.id) : db.models.find(m => m.id === aCtx.id))
     ? `<span class="achip">context: ${esc(aCtx.id)} <button class="btn small" data-action="aCtxClear" style="padding:0 0.25rem;">×</button></span>` : "";
 
@@ -1726,7 +1852,7 @@ function renderAssistant() {
     <div class="arail-head">
       <select id="aModelPick" title="Model — your choice, independent of the task" ${aBusy ? "disabled" : ""}
               style="font-size:0.72rem; padding:0.1rem 0.2rem; max-width:9.5rem;">
-        ${ASSISTANT_MODELS.map(m => `<option value="${esc(m.model)}" ${assistantModel() === m.model ? "selected" : ""}>${esc(m.name)}</option>`).join("")}
+        ${ASSISTANT_MODELS.map(m => `<option value="${esc(m.model)}" ${assistantModel() === m.model ? "selected" : ""}>${esc(modelOptionLabel(m))}</option>`).join("")}
       </select>
       <button class="btn small ${db.settings && db.settings.webTools ? "just" : ""}" data-action="aWebToggle"
               title="${db.settings && db.settings.webTools ? "Web access is ON — pages are untrusted data" : "Web access is OFF — the assistant sees only this workspace"}">
@@ -1745,10 +1871,10 @@ function renderAssistant() {
     </div>
     ${csDrawerHTML()}
     <div class="arail-foot">
-      ${noKey ? `<div class="notice" style="margin:0 0 0.45rem;font-size:0.72rem;">No <code>MY_ANTHROPIC_KEY</code> on the server, so the assistant cannot run. Set it in <code>lodestone/.env</code> and restart. Everything else in LODESTONE works without it.</div>` : ""}
-      <textarea id="aInput" placeholder="${isExternalModel() ? `Describe the work for ${esc((assistantActor()||{}).name||"the assistant")} — a briefing is written and you paste one line` : "Ask, or instruct… (Enter to send, Shift+Enter for a new line)"}" ${aBusy ? "disabled" : ""}></textarea>
+      ${noKey ? `<div class="notice" style="margin:0 0 0.45rem;font-size:0.72rem;">The assistant cannot run: ${gptSel ? "<code>OPENAI_API_KEY</code> is not set where the server runs." : esc(serverCaps.assistantReason || "the Claude Code CLI is not logged in with a Claude subscription.")} Everything else in LODESTONE works without it.</div>` : ""}
+      <textarea id="aInput" placeholder="${isLaunchedModel() ? `Describe the work for ${esc((assistantActor()||{}).name||"Claude Code")} — it runs here and its changeset is collected for review` : isExternalModel() ? `Describe the work for ${esc((assistantActor()||{}).name||"the assistant")} — a briefing is written and you paste one line` : "Ask, or instruct… (Enter to send, Shift+Enter for a new line)"}" ${aBusy ? "disabled" : ""}></textarea>
       <div style="display:flex;gap:0.4rem;margin-top:0.4rem;align-items:center;">
-        <button class="btn primary small" data-action="aSend" ${aBusy ? "disabled" : ""}>${isExternalModel() ? "Prepare briefing" : "Send"}</button>
+        <button class="btn primary small" data-action="aSend" ${aBusy ? "disabled" : ""}>${isLaunchedModel() ? "Run" : isExternalModel() ? "Prepare briefing" : "Send"}</button>
         <button class="btn small" data-action="aPopulate" ${aBusy ? "disabled" : ""} title="Research the decision question on the web and populate the library and board">Populate</button>
       <button class="btn small" data-action="aRedTeam" ${aBusy ? "disabled" : ""} title="Adversarial pass over the board — runs on whichever model you have chosen">Red-team</button>
         <button class="btn small" data-action="aConclude" ${aBusy ? "disabled" : ""} title="Form a recommendation for the decision question and justify it">Conclude</button>
@@ -1758,6 +1884,11 @@ function renderAssistant() {
   const body = document.getElementById("aBody");
   if (body) body.scrollTop = body.scrollHeight;
 }
+
+/* A run whose page has gone would wait on tool calls nobody will execute. */
+window.addEventListener("pagehide", () => {
+  if (aRun) navigator.sendBeacon("api/agent/cancel", JSON.stringify(aRun));
+});
 
 /* Context: opening a card's justification sets the chip, so the user can say
    "justify this" without typing an ID. */
@@ -1771,7 +1902,7 @@ document.addEventListener("click", (ev) => {
   if (!el) return;
   const a = el.dataset.action;
   if (a === "aSend") aSend();
-  else if (a === "aClear") { aChat = []; aConv = []; aContainer = null; render(); }
+  else if (a === "aClear") { aChat = []; aConv = []; aSession = null; aOaiPrev = null; render(); }
   else if (a === "aToggle") { aOpen = !aOpen; render(); }
   else if (a === "aCtxClear") { aCtx = null; renderAssistant(); }
   else if (a === "csAcceptAll") csAccept(null);
@@ -1797,7 +1928,8 @@ document.addEventListener("click", (ev) => {
       .then(()=>toast("Copied — paste it into the assistant"))
       .catch(()=>toast("Could not copy; select the text instead"));
   }
-  else if (a === "aStopWatch") { stopWatching(); const m=aChat[aChat.length-1]; if(m){ m.awaiting=false; m.text="Stopped waiting."; } render(); }
+  else if (a === "aStopWatch") { stopWatching(); const m=aChat[aChat.length-1];
+    if (m && m.run) fetch("api/agent/cancel", { method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(m.run) }); if(m){ m.awaiting=false; m.text="Stopped waiting."; } render(); }
   else if (a === "aWebToggle") {
     db.settings.webTools = !db.settings.webTools; save(); render();
     toast(db.settings.webTools ? "Web access on — page content is untrusted data" : "Web access off");

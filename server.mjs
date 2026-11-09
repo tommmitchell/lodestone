@@ -1,11 +1,13 @@
-// LODESTONE local server — serves the workbench UI and proxies assistant
-// requests to the Claude API. Credentials never reach the browser.
+// LODESTONE local server — serves the workbench UI and runs the assistant
+// through the Claude Code CLI, billed to the user's Claude subscription (see
+// claude-runner.mjs). No Anthropic API key is used anywhere.
 import http from "node:http";
 import { readFile, writeFile } from "node:fs/promises";
 import { readFileSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import Anthropic from "@anthropic-ai/sdk";
+import { createOpenAIRunner } from "./openai-runner.mjs";
+import { subscriptionStatus, startPanelRun, startExternalRun, pollEvents, relayToolCall, deliverToolResult, cancelRun } from "./claude-runner.mjs";
 import { BINDINGS, bindingFor } from "./model-bindings.mjs";
 import { runBrowser, browserAvailable } from "./adapters/browser.mjs";
 import { runXlsx, xlsxMode, excelAvailable, workbookPresent } from "./adapters/xlsx.mjs";
@@ -25,17 +27,11 @@ try {
 const PUBLIC_DIR = path.join(here, "public");
 const PORT = Number(process.env.PORT) || 8787;
 
-// ---- Cost bounding (Option 2) ----
-// Standard first-party rates, USD per million tokens. Cache reads bill ~0.1x
-// input rate; 5-minute-TTL cache writes ~1.25x. Estimates are conservative
-// (Sonnet 5 intro pricing may bill lower than estimated here).
-const PRICES = {
-  "claude-fable-5-1": { input: 10, output: 50 },
-  "claude-fable-5": { input: 10, output: 50 },
-  "claude-opus-5": { input: 5, output: 25 },
-  "claude-sonnet-5": { input: 3, output: 15 },
-  "claude-haiku-4-5": { input: 1, output: 5 },
-};
+// ---- Usage bounding ----
+// Calls bill to the Claude subscription, so there is no per-token charge. The
+// ledger records Claude Code's own API-equivalent estimate (total_cost_usd),
+// and the daily cap bounds that — a guard on subscription usage limits, not
+// a bill.
 const LEDGER_PATH = path.join(here, ".spend.json");
 const CONFIG_PATH = path.join(here, ".config.json");
 
@@ -77,19 +73,34 @@ async function appendLog(text) {
    explicit intent; otherwise the environment; otherwise $2. `limitSource` is
    reported to the interface so a value set in .env that is being overridden
    does not look like the app ignoring it. */
-let savedLimit = null;
-try { savedLimit = JSON.parse(readFileSync(CONFIG_PATH, "utf8")).dailyLimitUsd ?? null; } catch {}
+let savedConfig = {};
+try { savedConfig = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) || {}; } catch {}
+const savedLimit = savedConfig.dailyLimitUsd ?? null;
 const ENV_LIMIT = process.env.LODESTONE_DAILY_LIMIT_USD;
 let DAILY_LIMIT_USD = Number(savedLimit ?? ENV_LIMIT ?? "2");
 let limitSource = savedLimit != null ? "saved in the interface" : (ENV_LIMIT != null ? "LODESTONE_DAILY_LIMIT_USD in .env" : "default");
 
-async function setDailyLimit(usd) {
+/* A separate cap for the paid API (GPT models): that is real money, the
+   Claude figure is only a subscription-usage estimate, so one must never be
+   able to consume the other's allowance. */
+let API_LIMIT_USD = Number(savedConfig.apiDailyLimitUsd ?? process.env.LODESTONE_API_DAILY_LIMIT_USD ?? "5");
+
+const cleanUsd = (usd) => {
   const v = Number(usd);
   if (!isFinite(v) || v < 0 || v > 500) throw new Error("The daily cap must be a number between 0 and 500.");
-  DAILY_LIMIT_USD = Math.round(v * 100) / 100;
+  return Math.round(v * 100) / 100;
+};
+const saveConfig = () => writeFile(CONFIG_PATH, JSON.stringify({ dailyLimitUsd: DAILY_LIMIT_USD, apiDailyLimitUsd: API_LIMIT_USD }, null, 1));
+async function setDailyLimit(usd) {
+  DAILY_LIMIT_USD = cleanUsd(usd);
   limitSource = "saved in the interface";
-  await writeFile(CONFIG_PATH, JSON.stringify({ dailyLimitUsd: DAILY_LIMIT_USD }, null, 1));
+  await saveConfig();
   return DAILY_LIMIT_USD;
+}
+async function setApiLimit(usd) {
+  API_LIMIT_USD = cleanUsd(usd);
+  await saveConfig();
+  return API_LIMIT_USD;
 }
 
 let ledger = {};
@@ -100,24 +111,9 @@ async function addSpend(usd) {
   ledger[todayKey()] = todaySpend() + usd;
   try { await writeFile(LEDGER_PATH, JSON.stringify(ledger, null, 1)); } catch (e) { console.error("spend ledger write failed:", e.message); }
 }
-function estimateCost(model, u) {
-  const key = Object.keys(PRICES).find((k) => String(model).startsWith(k));
-  const p = PRICES[key] ?? PRICES["claude-opus-5"];
-  return (
-    ((u.input_tokens ?? 0) * p.input +
-      (u.cache_read_input_tokens ?? 0) * p.input * 0.1 +
-      (u.cache_creation_input_tokens ?? 0) * p.input * 1.25 +
-      (u.output_tokens ?? 0) * p.output) / 1e6
-  );
-}
-
 /* Model choice is the user's and is independent of the task. Roles ("red
    team") are prompt recipes, not model bindings. */
-const MODELS = new Set(["claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"]);
-
-// Auth comes exclusively from MY_ANTHROPIC_KEY (env or lodestone/.env).
-// Passing null when unset prevents the SDK's default ANTHROPIC_API_KEY fallback.
-const client = new Anthropic({ apiKey: process.env.MY_ANTHROPIC_KEY ?? null });
+const MODELS = new Set(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]);
 
 // Structured-output schema: every assistant reply is a cited answer plus zero
 // or more proposed cards for human review (FR-A1/A3/A5).
@@ -148,118 +144,41 @@ Tool discipline:
 
 When you have finished using tools, simply reply with your answer in prose — do not describe or emit tool-call syntax in that text. Cite card IDs as [F-1] and source IDs as (s5) inside the answer; those become live links, and an ID that does not exist renders as a broken reference, so never invent one. If something could not be grounded in the workspace, say so in the answer.`;
 
-async function handleAgentTurn(body) {
-  // One Claude call per request. The browser owns the conversation and the
-  // tool loop, because the workspace lives in its localStorage — the server
-  // cannot see it. See LODESTONE-Assistant-Spec.md section 2.1.
-  let model = typeof body.model === "string" ? body.model : "";
-  if (!MODELS.has(model)) model = "claude-sonnet-5";
-
-  if (todaySpend() >= DAILY_LIMIT_USD) {
-    return {
-      status: 429,
-      json: {
-        error: `Daily assistant spend limit reached ($${todaySpend().toFixed(2)} of $${DAILY_LIMIT_USD.toFixed(2)}). Raise the daily cap in Settings & data — no restart needed — or wait until tomorrow.`,
-      },
-    };
-  }
-
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  if (!messages.length) return { status: 400, json: { error: "messages are required." } };
-  const tools = Array.isArray(body.tools) ? body.tools : [];
-  // Anthropic-executed tools. They run on Anthropic's infrastructure, come
-  // back as server_tool_use / *_tool_result blocks, and are never dispatched
-  // to the browser's action registry — so the loop needs no special case.
-  if (body.webTools) {
-    // allowed_callers: ["direct"] is required by models without programmatic
-    // tool calling (Haiku 4.5 rejects the whole request with a 400 otherwise)
-    // and is harmless on models that do support it — the assistant only ever
-    // calls these directly, never from inside another tool.
-    tools.push({ type: "web_search_20260209", name: "web_search", max_uses: 8, allowed_callers: ["direct"] });
-    tools.push({ type: "web_fetch_20260209", name: "web_fetch", max_uses: 8, allowed_callers: ["direct"] });
-  }
-  const task = typeof body.task === "string" && body.task.trim() ? body.task.trim().slice(0, 4000) : "";
-  // Server-side tools (web search / fetch / code execution) may allocate a
-  // container. Once one exists, every later request in the SAME conversation
-  // must name it, or the API rejects the whole turn: "container_id is required
-  // when there are pending tool uses generated by code execution with tools."
-  const container = typeof body.container === "string" && body.container ? body.container : undefined;
-
-  const response = await client.messages.create({
-    model,
-    max_tokens: 8000,
-    ...(container ? { container } : {}),
-    // Stable prefix first so it caches; the task recipe is stable per task.
-    system: [
-      { type: "text", text: `${COMMON_RULES}\n\n${AGENT_RULES}`, cache_control: { type: "ephemeral" } },
-      ...(task ? [{ type: "text", text: `Task recipe for this request:\n${task}` }] : []),
-    ],
-    tools,
-    messages,
-  });
-
-  if (response.stop_reason === "refusal") {
-    return {
-      status: 200,
-      json: {
-        content: [{ type: "text", text: "The model declined this request (safety classifiers). Rephrase the question or narrow its scope." }],
-        stop_reason: "end_turn",
-        model: response.model,
-      },
-    };
-  }
-
-  const requestUsd = estimateCost(response.model, response.usage);
-  await addSpend(requestUsd);
-  return {
-    status: 200,
-    json: {
-      content: response.content,
-      stop_reason: response.stop_reason,
-      model: response.model,
-      container: response.container ? response.container.id : null,
-      usage: {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_read_input_tokens: response.usage.cache_read_input_tokens,
-        cache_creation_input_tokens: response.usage.cache_creation_input_tokens,
-      },
-      cost: {
-        request_usd: requestUsd,
-        today_usd: todaySpend(),
-        daily_limit_usd: DAILY_LIMIT_USD,
-      },
-    },
-  };
+/* The system prompt for a panel run. Under Claude Code the registry's tools
+   carry the MCP server prefix, and the web tools are Claude Code's own. */
+function panelSystemPrompt(task, web) {
+  const naming = `Your LODESTONE tools are exposed with the prefix mcp__lodestone__ (for example mcp__lodestone__get_card); these instructions refer to them by their short names.` +
+    (web ? ` Web access is on: WebSearch and WebFetch are available.` : ` Web access is off: you have no web tools, only the workspace.`);
+  return `${COMMON_RULES}\n\n${AGENT_RULES}\n\n${naming}` + (task ? `\n\nTask recipe for this request:\n${task.slice(0, 4000)}` : "");
+}
+function gptSystemPrompt(task, web) {
+  const naming = web ? `Web access is on: the web_search tool is available.` : `Web access is off: you have no web tools, only the workspace.`;
+  return `${COMMON_RULES}\n\n${AGENT_RULES}\n\n${naming}` + (task ? `\n\nTask recipe for this request:\n${task.slice(0, 4000)}` : "");
 }
 
+const openai = createOpenAIRunner({ ledgerPath: path.join(here, ".spend-api.json"), getLimit: () => API_LIMIT_USD });
 
-function assistantError(e) {
-  // Missing credentials surface as a plain Error at request-build time.
-  if (e instanceof Anthropic.AuthenticationError ||
-      /could not resolve authentication/i.test(e?.message ?? "")) {
-    return {
-      status: 401,
-      json: {
-        error:
-          "No valid Anthropic credentials. Set MY_ANTHROPIC_KEY in lodestone/.env (or in the environment you run `npm start` from), then restart the server.",
-      },
-    };
-  }
-  if (e instanceof Anthropic.RateLimitError) {
-    return { status: 429, json: { error: "Rate limited by the Claude API — wait a moment and retry." } };
-  }
-  if (e instanceof Anthropic.APIConnectionError) {
-    return { status: 502, json: { error: "Could not reach the Claude API — check your network connection." } };
-  }
-  if (e instanceof Anthropic.APIError) {
-    // An API error used to be returned to the browser and recorded nowhere,
-    // so a failing request left no trace for anyone to diagnose.
-    console.error(`[assistant] Claude API error ${e.status ?? "?"}: ${e.message}`);
-    return { status: e.status ?? 500, json: { error: `Claude API error: ${e.message}` } };
-  }
-  console.error(e);
-  return { status: 500, json: { error: "Internal server error." } };
+const AGENT_HOME = path.join(here, ".agent-home");
+const runnerCtx = {
+  models: MODELS,
+  bridgePath: path.join(here, "agent-bridge.mjs"),
+  baseUrl: `http://127.0.0.1:${PORT}`,
+  agentHome: AGENT_HOME,
+  briefingDir: BRIEFING_DIR,
+  changesetDir: CHANGESET_DIR,
+  systemPrompt: panelSystemPrompt,
+  addSpend, todaySpend, limit: () => DAILY_LIMIT_USD,
+};
+
+async function readJson(req, max) {
+  let raw = "";
+  req.setEncoding("utf8");
+  for await (const chunk of req) { raw += chunk; if (raw.length > max) throw Object.assign(new Error("Request too large."), { status: 413 }); }
+  try { return JSON.parse(raw || "{}"); } catch { throw Object.assign(new Error("Invalid JSON body."), { status: 400 }); }
+}
+function sendJson(res, status, json) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(json));
 }
 
 /* ============================================================================
@@ -940,29 +859,43 @@ const MIME = {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
 
-  if (req.method === "POST" && url.pathname === "/api/assistant") {
-    let raw = "";
-    req.setEncoding("utf8");
-    for await (const chunk of req) {
-      raw += chunk;
-      if (raw.length > 4_000_000) {
-        res.writeHead(413, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Request too large." }));
-        return;
-      }
-    }
-    let result;
+  /* Assistant runs, through the Claude Code CLI on the user's subscription.
+     start → the browser long-polls events → each LODESTONE tool call arrives
+     as an event, is executed in the browser, and its result posted back. */
+  if (url.pathname.startsWith("/api/agent/") || url.pathname === "/api/external/launch") {
     try {
-      const body = JSON.parse(raw || "{}");
-      result = await handleAgentTurn(body);
+      if (req.method === "POST" && url.pathname === "/api/agent/start") {
+        const r = await startPanelRun(await readJson(req, 4_000_000), runnerCtx);
+        return sendJson(res, r.error ? r.status : 200, r.error ? { error: r.error } : r);
+      }
+      if (req.method === "POST" && url.pathname === "/api/agent/openai") {
+        const r = await openai.turn(await readJson(req, 4_000_000), gptSystemPrompt);
+        return sendJson(res, r.status, r.json);
+      }
+      if (req.method === "POST" && url.pathname === "/api/external/launch") {
+        const r = await startExternalRun(await readJson(req, 100_000), runnerCtx);
+        return sendJson(res, r.error ? r.status : 200, r.error ? { error: r.error } : r);
+      }
+      if (req.method === "GET" && url.pathname === "/api/agent/events") {
+        const r = await pollEvents(url.searchParams.get("run"), url.searchParams.get("token"), url.searchParams.get("after"));
+        return sendJson(res, r.status, r.json);
+      }
+      if (req.method === "POST" && url.pathname === "/api/agent/toolcall") {
+        const r = await relayToolCall(await readJson(req, 1_000_000), req.headers["x-lodestone-token"]);
+        return sendJson(res, r.status, r.json);
+      }
+      if (req.method === "POST" && url.pathname === "/api/agent/result") {
+        const r = deliverToolResult(await readJson(req, 4_000_000));
+        return sendJson(res, r.status, r.json);
+      }
+      if (req.method === "POST" && url.pathname === "/api/agent/cancel") {
+        const r = cancelRun(await readJson(req, 10_000));
+        return sendJson(res, r.status, r.json);
+      }
     } catch (e) {
-      result = e instanceof SyntaxError
-        ? { status: 400, json: { error: "Invalid JSON body." } }
-        : assistantError(e);
+      if (!e.status) console.error("[agent]", e);
+      return sendJson(res, e.status || 500, { error: e.status ? e.message : "Internal server error." });
     }
-    res.writeHead(result.status, { "content-type": "application/json" });
-    res.end(JSON.stringify(result.json));
-    return;
   }
 
   // Lets the page discover what this deployment can actually do. The published
@@ -1178,6 +1111,12 @@ const server = http.createServer(async (req, res) => {
     for await (const chunk of req) { raw += chunk; if (raw.length > 10_000) break; }
     try {
       const body = JSON.parse(raw || "{}");
+      if (body.kind === "api") {
+        const v = await setApiLimit(body.usd);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ apiDailyLimitUsd: v, apiSpentTodayUsd: openai.todaySpend() }));
+        return;
+      }
       const v = await setDailyLimit(body.usd);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ dailyLimitUsd: v, spentTodayUsd: todaySpend(), limitSource }));
@@ -1189,16 +1128,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/capabilities") {
+    const auth = await subscriptionStatus();
     res.writeHead(200, { "content-type": "application/json" });
     const r = runnerReadiness();
     res.end(JSON.stringify({
       // Report whether the assistant can actually run, not merely that the
       // module exists. Claiming availability without credentials is the same
       // failure mode as a model badge that lies about runnability.
-      assistant: !!process.env.MY_ANTHROPIC_KEY,
+      assistant: auth.ok,
+      assistantReason: auth.reason,
+      billing: auth.ok ? `Claude ${auth.subscriptionType || ""} subscription (via Claude Code)`.replace("  ", " ") : null,
       dailyLimitUsd: DAILY_LIMIT_USD,
       spentTodayUsd: Math.round(todaySpend() * 10000) / 10000,
       limitSource,
+      openai: openai.available(),
+      apiDailyLimitUsd: API_LIMIT_USD,
+      apiSpentTodayUsd: Math.round(openai.todaySpend() * 10000) / 10000,
       logFile: path.basename(LOG_PATH),
       backupDir: "backups",
       // Absolute, because an external assistant may be run from anywhere and a
@@ -1270,15 +1215,20 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(405).end();
 });
 
-server.listen(PORT, () => {
-  console.log(`LODESTONE running at http://localhost:${PORT}`);
-  console.log(`Assistant models: claude-sonnet-5 (Q&A default), claude-opus-5 (red-team default)`);
+// Loopback only. Assistant runs draw on the user's own Claude subscription,
+// and the subscription terms do not allow serving other people through it —
+// nor should anyone else on the network be able to trigger runs or read
+// backups. Exposing this wider needs real authentication first.
+server.listen(PORT, "127.0.0.1", async () => {
+  console.log(`LODESTONE running at http://localhost:${PORT} (loopback only)`);
   console.log(`Adapters — browser: ${browserAvailable() ? "ready (system Chrome)" : "no Chrome found"}; excel: ${excelAvailable() ? "ready" : "not found (workbooks read-only)"}; python: ${pythonReady(here, BINDINGS.m5 || {}) ? "ready (BLAST-Lite venv)" : "venv not set up"}`);
   console.log(`Conversation log: conversations/${path.basename(LOG_PATH)}`);
-  console.log(`Daily spend limit: $${DAILY_LIMIT_USD.toFixed(2)} (spent today: $${todaySpend().toFixed(2)})`);
-  if (!process.env.MY_ANTHROPIC_KEY) {
-    console.log(
-      "Note: MY_ANTHROPIC_KEY is not set (env or lodestone/.env). The UI will work; assistant calls will return a credentials error until it is set.",
-    );
-  }
+  console.log(`Daily usage cap: $${DAILY_LIMIT_USD.toFixed(2)} API-equivalent (used today: ≈$${todaySpend().toFixed(2)})`);
+  const auth = await subscriptionStatus({ fresh: true });
+  console.log(auth.ok
+    ? `Assistant: Claude Code CLI, billed to your Claude ${auth.subscriptionType || ""} subscription (auth: ${auth.authMethod}).`
+    : `Assistant unavailable: ${auth.reason}`);
+  console.log(openai.available()
+    ? `GPT models: OpenAI paid API (OPENAI_API_KEY), daily cap $${API_LIMIT_USD.toFixed(2)} (spent today: $${openai.todaySpend().toFixed(2)})`
+    : `GPT models unavailable: OPENAI_API_KEY is not set.`);
 });

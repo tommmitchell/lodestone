@@ -120,6 +120,30 @@ off GitHub, so send it only to people meant to see the analysis.
 To give every new workspace on your own machine a starting evidence set
 instead, copy `public/seed.example.js` to `public/seed.js` and edit it.
 
+### Starting again from empty
+
+Workspaces are stored by the browser, not in this folder, so deleting and
+re-cloning the repository does **not** give you an empty LODESTONE — the old
+workspaces are still there when you open it. To clear them in Chrome:
+
+1. Export any workspace you want to keep (see above). The next steps delete
+   every workspace in this browser, permanently.
+2. Open LODESTONE (`http://localhost:8787`) and press **Option-Command-I**
+   (or right-click the page and choose **Inspect**) to open DevTools.
+3. Click the **Application** tab. If it is not visible, click **»** at the end
+   of the tab row and pick it from the list.
+4. In the left sidebar, under **Storage**, expand **Local storage**.
+5. Right-click `http://localhost:8787` and choose **Clear**.
+6. Reload the page. LODESTONE starts with one empty workspace.
+
+It must be **Local storage**: LODESTONE keeps nothing in *Session storage*, so
+clearing that entry changes nothing.
+
+Two ways to get an empty LODESTONE without deleting anything: open it in an
+Incognito window (storage starts empty and is discarded when the window
+closes), or start it on another port with `PORT=8788 npm start` (each port has
+its own store).
+
 ## How the assistant works
 
 The assistant rail is persistent on the right of **every** view, collapsible.

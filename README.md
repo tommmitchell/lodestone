@@ -88,7 +88,10 @@ A workspace travels as one JSON file. Anyone with LODESTONE installed can open
 it, including on a fresh install with nothing in it yet.
 
 **To send one:** open the workspace, go to **Settings & data → Data** and click
-**Export workspace (.json)**. Send the downloaded file to the other person.
+**Export workspace (.json)**. The download is named after the workspace and
+the time of export, e.g.
+`lodestone-battery-recycling-research-funding-fy2028-2026-12-06-181502.json`.
+Send that file to the other person.
 
 **To open one:** install LODESTONE (see *Run it* above), go to **Settings &
 data → Data**, click **Import workspace or changeset (.json)** and pick the

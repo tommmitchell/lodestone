@@ -388,7 +388,7 @@ function seedData(){
   const base = {
     ws: seed && seed.ws ? clone(seed.ws) : {
       title: "New LODESTONE workspace",
-      question: "No seed file found — copy public/seed.example.js to public/seed.js to load a starting evidence set, or just begin adding cards.",
+      question: "No decision question yet. To open a workspace someone shared with you, go to Settings & data → Import workspace or changeset (.json). To start your own, set the question in Settings & data and begin adding cards.",
       criteria: []
     },
     cards: clone(seed && seed.cards) || [],

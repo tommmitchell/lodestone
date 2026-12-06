@@ -82,6 +82,41 @@ subscription cap — neither can consume the other's allowance.
 The subscription terms cover your own use of Claude Code. The server binds to
 `127.0.0.1` only — do not expose it to other people.
 
+## Sharing a workspace
+
+A workspace travels as one JSON file. Anyone with LODESTONE installed can open
+it, including on a fresh install with nothing in it yet.
+
+**To send one:** open the workspace, go to **Settings & data → Data** and click
+**Export workspace (.json)**. Send the downloaded file to the other person.
+
+**To open one:** install LODESTONE (see *Run it* above), go to **Settings &
+data → Data**, click **Import workspace or changeset (.json)** and pick the
+file. It arrives as a **new** workspace next to the ones already there, so
+nothing is overwritten. On a fresh install the only other workspace is the
+empty "New LODESTONE workspace" created at first launch, which can be deleted.
+
+What the file carries: the decision question and criteria, cards, sources,
+lists, recorded model runs, the journal, the model registry, the actors, and
+the sender's assistant settings (which the recipient may want to change in
+Settings & data).
+
+What it does not carry:
+
+- **Other workspaces.** Export covers the open workspace only.
+- **Third-party model files** (EverBatt, BLAST-Lite, …). Recorded runs are
+  visible, but re-running those models needs the recipient's own copies — see
+  `models/README.md`.
+- **Keys and logs.** `.env`, conversation logs, briefings and backups stay on
+  the sender's machine. The recipient needs their own Claude login for the
+  assistant.
+
+The file contains the full evidence, which this repository deliberately keeps
+off GitHub, so send it only to people meant to see the analysis.
+
+To give every new workspace on your own machine a starting evidence set
+instead, copy `public/seed.example.js` to `public/seed.js` and edit it.
+
 ## How the assistant works
 
 The assistant rail is persistent on the right of **every** view, collapsible.
@@ -140,8 +175,9 @@ would attach to.
 ## Notes
 
 - Workspace data lives in the **browser's localStorage** (per origin — the
-  localhost app and the published artifact have separate stores; move data
-  between them with Settings → Export/Import JSON).
+  localhost app and the published artifact have separate stores, as do
+  different ports and browser profiles; move data between them as described in
+  *Sharing a workspace*). Deleting the repository folder does not delete it.
 - Refusals (`stop_reason: "refusal"`) are surfaced as a plain message, not an
   error.
 - Rough usage: a short Q&A turn measured ≈$0.04–0.07 API-equivalent (Sonnet 5

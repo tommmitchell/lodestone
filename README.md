@@ -5,24 +5,6 @@ published-artifact version cannot run. The assistant is agentic: it operates the
 workbench through the same action layer the interface uses, so it can read every
 card, source, run and audit, and can run any model you can run.
 
-## Design principle 7 — interface parity
-
-> The assistant can **see** anything the user can see through the interface, and
-> **do** anything the user can do through it.
-
-Capability comes from one **ACTIONS registry** from which both the interface
-handlers and the assistant's tool schemas are generated, so the two cannot drift
-apart — parity is structural, not aspirational. A capability withheld from the
-assistant is a documented exception, not an accident of plumbing.
-
-Parity appears to collide with the human-in-the-loop principle. The
-reconciliation: **parity governs capability; principle 2 governs commitment.**
-The assistant executes real actions through real handlers, but durable mutations
-accumulate into a reviewable, revertible changeset. Reads and model runs are not
-durable mutations and execute directly.
-
-Full design: `LODESTONE-Assistant-Spec.md`.
-
 ## Run it
 
 ```sh
@@ -322,3 +304,48 @@ That last row is why the LLM is deliberately kept out of the execution path:
 The LLM translates a question into parameters and interprets the resulting
 chart, but it never "runs" the model, because a language model asked to run a
 simulator will produce fluent, plausible, fabricated numbers.
+
+## Design principles
+
+LODESTONE is built on seven principles. They are numbered because the
+specifications refer to them by number.
+
+1. **Every claim carries its provenance.** A card without a source is visibly
+   marked unverified. The assistant cites card and source IDs inline, and each
+   citation is validated against the workspace, so an invented reference shows
+   as broken rather than looking plausible.
+2. **Human in the loop for anything durable.** The assistant proposes; only a
+   user accepts. Accepted cards are marked as assistant-proposed and stay
+   distinguishable afterwards.
+3. **Models are evidence too.** A run is captured with its parameters, outputs,
+   endpoint, elapsed time and runner, and can be promoted to a library source
+   and cited like any document.
+4. **Freshness is first-class.** Sources carry freshness notes, and the USGS
+   connector always resolves the newest annual release rather than a pinned
+   one. Automated re-checking of monitored URLs is not built.
+5. **Divergence is content, not noise.** Conflicting cards are linked
+   `conflicts-with`, and both display the conflict until a user resolves it.
+6. **Refuse rather than mislead.** Where the system cannot produce a
+   trustworthy number it says so instead of producing a plausible one: a
+   spreadsheet write that does not land aborts the run, an empty API result
+   explains why it is empty, and withheld statistical values are never coerced
+   to zero.
+7. **Interface parity.** Described below.
+
+### Principle 7 — interface parity
+
+> The assistant can **see** anything the user can see through the interface, and
+> **do** anything the user can do through it.
+
+Capability comes from one **ACTIONS registry** from which both the interface
+handlers and the assistant's tool schemas are generated, so the two cannot drift
+apart — parity is structural, not aspirational. A capability withheld from the
+assistant is a documented exception, not an accident of plumbing.
+
+Parity appears to collide with the human-in-the-loop principle. The
+reconciliation: **parity governs capability; principle 2 governs commitment.**
+The assistant executes real actions through real handlers, but durable mutations
+accumulate into a reviewable, revertible changeset. Reads and model runs are not
+durable mutations and execute directly.
+
+Full design: `LODESTONE-Assistant-Spec.md`.
